@@ -141,6 +141,16 @@ impl<'a, 'b> FullParams<'a, 'b> {
         self.fp.no_context = no_context;
     }
 
+    /// Prepend the initial prompt to every decode window, not only the first.
+    ///
+    /// The text decoded so far then fills only what [`Self::set_n_max_text_ctx`] leaves after
+    /// the prompt, so a budget of the prompt's length conditions every window on the prompt alone.
+    ///
+    /// Defaults to false.
+    pub fn set_carry_initial_prompt(&mut self, carry_initial_prompt: bool) {
+        self.fp.carry_initial_prompt = carry_initial_prompt;
+    }
+
     /// Do not generate timestamps.
     ///
     /// Defaults to false.
