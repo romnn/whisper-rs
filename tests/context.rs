@@ -42,3 +42,27 @@ fn tokenize_reports_the_needed_budget() {
     }
     assert_eq!(ctx.tokenize(text, needed).expect("tokenize").len(), needed);
 }
+
+/// The decoder takes at least one token and as many as the text context has positions.
+#[test]
+fn decode_checks_the_number_of_tokens() {
+    let ctx = context();
+    let max = ctx.n_text_ctx() as usize;
+    let mut state = ctx.create_state().expect("create a state");
+
+    state.decode(&vec![100; max], 0, 2).expect("a full context");
+    state.decode(&[100], max - 1, 2).expect("the last position");
+
+    assert!(matches!(
+        state.decode(&[], 0, 2),
+        Err(WhisperError::NoTokens)
+    ));
+    for (tokens, n_past) in [(vec![100; max + 1], 0), (vec![100], max)] {
+        match state.decode(&tokens, n_past, 2) {
+            Err(WhisperError::TooManyTokens { needed, max: m }) => {
+                assert_eq!((needed, m), (max + 1, max));
+            }
+            other => panic!("expected too many tokens, got {other:?}"),
+        }
+    }
+}

@@ -16,6 +16,10 @@ pub use token::WhisperToken;
 pub struct WhisperState {
     ctx: Arc<WhisperInnerContext>,
     ptr: *mut whisper_rs_sys::whisper_state,
+    /// The row of logits that belongs to the last token given to [`Self::decode`].
+    /// `None` until that call succeeds and after [`Self::full`] and [`Self::lang_detect`], which
+    /// leave other logits behind.
+    logits_row: Option<usize>,
 }
 
 unsafe impl Send for WhisperState {}
@@ -38,7 +42,11 @@ impl WhisperState {
         ctx: Arc<WhisperInnerContext>,
         ptr: *mut whisper_rs_sys::whisper_state,
     ) -> Self {
-        Self { ctx, ptr }
+        Self {
+            ctx,
+            ptr,
+            logits_row: None,
+        }
     }
 
     /// Convert raw PCM audio (floating point 32 bit) to log mel spectrogram.
@@ -150,13 +158,13 @@ impl WhisperState {
     /// tokens + n_tokens is the provided context for the decoder.
     ///
     /// # Arguments
-    /// * tokens: The tokens to decode.
-    /// * n_tokens: The number of tokens to decode.
+    /// * tokens: The tokens to decode, at least one.
     /// * n_past: The number of past tokens to use for the decoding.
     /// * n_threads: How many threads to use. Defaults to 1. Must be at least 1, returns an error otherwise.
     ///
     /// # Returns
-    /// Ok(()) on success, Err(WhisperError) on failure.
+    /// Ok(()) on success, [`WhisperError::TooManyTokens`] when `n_past` and `tokens` together exceed
+    /// [`crate::WhisperContext::n_text_ctx`], another Err(WhisperError) on failure.
     ///
     /// # C++ equivalent
     /// `int whisper_decode(struct whisper_context * ctx, const whisper_token * tokens, int n_tokens, int n_past, int n_threads)`
@@ -169,6 +177,16 @@ impl WhisperState {
         if threads < 1 {
             return Err(WhisperError::InvalidThreadCount);
         }
+        if tokens.is_empty() {
+            return Err(WhisperError::NoTokens);
+        }
+        // The decoder has this many positions for past and new tokens together.
+        let max = self.ctx.n_text_ctx() as usize;
+        let needed = n_past.saturating_add(tokens.len());
+        if needed > max {
+            return Err(WhisperError::TooManyTokens { needed, max });
+        }
+        self.logits_row = None;
         let ret = unsafe {
             whisper_rs_sys::whisper_decode_with_state(
                 self.ctx.ctx,
@@ -182,6 +200,7 @@ impl WhisperState {
         if ret == -1 {
             Err(WhisperError::UnableToCalculateEvaluation)
         } else if ret == 0 {
+            self.logits_row = Some(tokens.len() - 1);
             Ok(())
         } else {
             Err(WhisperError::GenericError(ret))
@@ -203,7 +222,7 @@ impl WhisperState {
     /// # C++ equivalent
     /// `int whisper_lang_auto_detect(struct whisper_context * ctx, int offset_ms, int n_threads, float * lang_probs)`
     pub fn lang_detect(
-        &self,
+        &mut self,
         offset_ms: usize,
         threads: usize,
     ) -> Result<(i32, Vec<f32>), WhisperError> {
@@ -211,6 +230,7 @@ impl WhisperState {
             return Err(WhisperError::InvalidThreadCount);
         }
 
+        self.logits_row = None;
         let mut lang_probs: Vec<f32> = vec![0.0; crate::standalone::get_lang_max_id() as usize + 1];
         let ret = unsafe {
             whisper_rs_sys::whisper_lang_auto_detect_with_state(
@@ -229,21 +249,25 @@ impl WhisperState {
     }
 
     // logit functions
-    /// Gets logits obtained from the last call to [WhisperState::decode].
-    /// As of whisper.cpp 1.4.1, only a single row of logits is available, corresponding to the last token in the input.
+    /// Gets the logits of the last token given to the last call to [WhisperState::decode].
     ///
     /// # Returns
-    /// A slice of logits with length equal to n_vocab.
+    /// A slice of logits with length equal to n_vocab, or [`WhisperError::DecodeNotComplete`] when
+    /// the last `decode` failed or none has run since the state was created or since the last
+    /// [`Self::full`] or [`Self::lang_detect`].
     ///
     /// # C++ equivalent
     /// `float * whisper_get_logits(struct whisper_context * ctx)`
     pub fn get_logits(&self) -> Result<&[f32], WhisperError> {
+        let row = self.logits_row.ok_or(WhisperError::DecodeNotComplete)?;
         let ret = unsafe { whisper_rs_sys::whisper_get_logits_from_state(self.ptr) };
         if ret.is_null() {
             return Err(WhisperError::NullPointer);
         }
-        let n_vocab = self.n_vocab();
-        Ok(unsafe { std::slice::from_raw_parts(ret, n_vocab as usize) })
+        let n_vocab = self.n_vocab() as usize;
+        // SAFETY: whisper.cpp holds `n_vocab` logits for each token of the last batch, and `row` is
+        // the index of a token in it.
+        Ok(unsafe { std::slice::from_raw_parts(ret.add(row * n_vocab), n_vocab) })
     }
 
     // model attributes
@@ -295,6 +319,7 @@ impl WhisperState {
             return Err(WhisperError::NoSamples);
         }
 
+        self.logits_row = None;
         let ret = unsafe {
             whisper_rs_sys::whisper_full_with_state(
                 self.ctx.ctx,
@@ -358,5 +383,45 @@ impl WhisperState {
     /// Get an iterator over all segments.
     pub fn as_iter(&self) -> WhisperStateSegmentIterator<'_> {
         WhisperStateSegmentIterator::new(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{WhisperContext, WhisperContextParameters, WhisperError, WhisperState};
+
+    fn state() -> WhisperState {
+        let model = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/sys/whisper.cpp/models/for-tests-ggml-tiny.en.bin"
+        );
+        WhisperContext::new_with_params(model, WhisperContextParameters::default())
+            .expect("load the test model")
+            .create_state()
+            .expect("create a state")
+    }
+
+    #[test]
+    fn test_get_logits_returns_the_row_of_the_last_token() {
+        let mut state = state();
+        assert!(matches!(
+            state.get_logits(),
+            Err(WhisperError::DecodeNotComplete)
+        ));
+
+        // The model has no weights, so mark the rows to see which one the decoder writes.
+        // The first call sizes the buffer, the second one leaves the rows it skips alone.
+        let tokens = [100, 200, 300];
+        state.decode(&tokens, 0, 1).expect("decode");
+        let n_vocab = state.n_vocab() as usize;
+        unsafe {
+            let logits = whisper_rs_sys::whisper_get_logits_from_state(state.ptr);
+            std::slice::from_raw_parts_mut(logits, tokens.len() * n_vocab).fill(42.0);
+        }
+
+        state.decode(&tokens, 0, 1).expect("decode");
+        let logits = state.get_logits().expect("logits");
+        assert_eq!(logits.len(), n_vocab);
+        assert!(logits.iter().all(|logit| *logit != 42.0));
     }
 }
