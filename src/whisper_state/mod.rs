@@ -197,7 +197,7 @@ impl WhisperState {
                 threads as c_int,
             )
         };
-        if ret == -1 {
+        if ret == 1 {
             Err(WhisperError::UnableToCalculateEvaluation)
         } else if ret == 0 {
             self.logits_row = Some(tokens.len() - 1);
@@ -329,16 +329,12 @@ impl WhisperState {
                 data.len() as c_int,
             )
         };
-        if ret == -1 {
-            Err(WhisperError::UnableToCalculateSpectrogram)
-        } else if ret == 7 {
-            Err(WhisperError::FailedToEncode)
-        } else if ret == 8 {
-            Err(WhisperError::FailedToDecode)
-        } else if ret == 0 {
-            Ok(())
-        } else {
-            Err(WhisperError::GenericError(ret))
+        match ret {
+            0 => Ok(()),
+            -2 => Err(WhisperError::UnableToCalculateSpectrogram),
+            -6 => Err(WhisperError::FailedToEncode),
+            -8 | -9 => Err(WhisperError::FailedToDecode),
+            _ => Err(WhisperError::GenericError(ret)),
         }
     }
 
