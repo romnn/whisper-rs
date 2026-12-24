@@ -1,6 +1,5 @@
-use crate::whisper_grammar::WhisperGrammarElement;
-use crate::whisper_vad::WhisperVadParams;
-use std::ffi::{c_char, c_float, c_int, CString};
+use crate::whisper_grammar::{WhisperGrammarElement, WhisperGrammarElementType};
+use std::ffi::{c_float, c_int, CStr, CString};
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::fmt::Result as FmtResult;
@@ -46,12 +45,27 @@ type SegmentCallbackFn = Mutex<Box<dyn FnMut(SegmentCallbackData) + Send>>;
 type ProgressCallbackFn = Mutex<Box<dyn FnMut(i32) + Send>>;
 type AbortCallbackFn = Mutex<Box<dyn FnMut() -> bool + Send>>;
 
+/// A grammar in the shape whisper.cpp reads it.
+struct Grammar {
+    rules: Vec<Vec<whisper_rs_sys::whisper_grammar_element>>,
+    /// Points at the elements of each rule in `rules`.
+    table: Vec<*const whisper_rs_sys::whisper_grammar_element>,
+}
+
+// SAFETY: `table` points only into `rules`, and nothing changes either of them.
+unsafe impl Send for Grammar {}
+unsafe impl Sync for Grammar {}
+
 #[derive(Clone)]
 pub struct FullParams<'a, 'b> {
     pub(crate) fp: whisper_rs_sys::whisper_full_params,
     phantom_lang: PhantomData<&'a str>,
     phantom_tokens: PhantomData<&'b [c_int]>,
-    grammar: Option<Vec<whisper_rs_sys::whisper_grammar_element>>,
+    // What `fp` points at.
+    // Clones of the params share it, as they copy the pointers.
+    language: Option<Arc<CStr>>,
+    initial_prompt: Option<Arc<CStr>>,
+    grammar: Option<Arc<Grammar>>,
     progress_callback_safe: Option<Arc<ProgressCallbackFn>>,
     abort_callback_safe: Option<Arc<AbortCallbackFn>>,
     segment_calllback_safe: Option<Arc<SegmentCallbackFn>>,
@@ -92,6 +106,8 @@ impl<'a, 'b> FullParams<'a, 'b> {
             fp,
             phantom_lang: PhantomData,
             phantom_tokens: PhantomData,
+            language: None,
+            initial_prompt: None,
             grammar: None,
             progress_callback_safe: None,
             abort_callback_safe: None,
@@ -144,7 +160,9 @@ impl<'a, 'b> FullParams<'a, 'b> {
     /// Prepend the initial prompt to every decode window, not only the first.
     ///
     /// The text decoded so far then fills only what [`Self::set_n_max_text_ctx`] leaves after
-    /// the prompt, so a budget of the prompt's length conditions every window on the prompt alone.
+    /// the prompt and the token that marks it as previous text.
+    /// A budget of the prompt's length plus one therefore conditions every window on the prompt
+    /// alone.
     ///
     /// Defaults to false.
     pub fn set_carry_initial_prompt(&mut self, carry_initial_prompt: bool) {
@@ -301,13 +319,16 @@ impl<'a, 'b> FullParams<'a, 'b> {
     /// Either has the same effect.
     ///
     /// Defaults to "en".
-    pub fn set_language(&mut self, language: Option<&'a str>) {
-        self.fp.language = match language {
-            Some(language) => CString::new(language)
+    pub fn set_language(&mut self, language: Option<&str>) {
+        self.language = language.map(|language| {
+            CString::new(language)
                 .expect("Language contains null byte")
-                .into_raw() as *const _,
-            None => std::ptr::null(),
-        };
+                .into()
+        });
+        self.fp.language = self
+            .language
+            .as_ref()
+            .map_or(std::ptr::null(), |language| language.as_ptr());
     }
 
     /// Set `detect_language`.
@@ -733,35 +754,42 @@ impl<'a, 'b> FullParams<'a, 'b> {
         self.fp.abort_callback_user_data = user_data;
     }
 
-    /// Enable an array of grammar elements to be passed to the whisper model.
+    /// Constrain the output to a grammar, given as one list of elements per rule.
     ///
-    /// Defaults to an empty vector.
-    pub fn set_grammar(&mut self, grammar: Option<&[WhisperGrammarElement]>) {
-        if let Some(grammar) = grammar {
-            // convert to c types
-            let inner = grammar.iter().map(|e| e.to_c_type()).collect::<Vec<_>>();
-            // turn into ptr and len
-            let grammar_ptr = inner.as_ptr() as *mut _;
-            let grammar_len = inner.len();
-
-            self.grammar = Some(inner);
-
-            // set the grammar
-            self.fp.grammar_rules = grammar_ptr;
-            self.fp.n_grammar_rules = grammar_len;
-        } else {
-            self.grammar = None;
-            self.fp.grammar_rules = std::ptr::null_mut();
-            self.fp.n_grammar_rules = 0;
-            self.fp.i_start_rule = 0;
-        }
+    /// A [`WhisperGrammarElementType::RuleReference`] names a rule by its index in `rules`.
+    /// The closing [`WhisperGrammarElementType::End`] of a rule is optional.
+    /// Decoding starts at rule 0, unless [`Self::set_start_rule`] picks another one afterwards.
+    ///
+    /// whisper.cpp aborts the process when a rule can reach itself before it consumes a character,
+    /// or starts with a [`WhisperGrammarElementType::CharacterAlternate`] or
+    /// [`WhisperGrammarElementType::CharacterRangeUpper`].
+    ///
+    /// Defaults to None.
+    ///
+    /// # Panics
+    /// This method will panic if `rules` is empty or references a rule that it does not contain.
+    pub fn set_grammar(&mut self, rules: Option<&[Vec<WhisperGrammarElement>]>) {
+        self.grammar = rules.map(|rules| Arc::new(Grammar::new(rules)));
+        let table = self.grammar.as_ref().map(|grammar| &grammar.table);
+        self.fp.grammar_rules = table.map_or(std::ptr::null_mut(), |table| {
+            table.as_ptr() as *mut *const _
+        });
+        self.fp.n_grammar_rules = table.map_or(0, Vec::len);
+        self.fp.i_start_rule = 0;
     }
 
     /// Set the start grammar rule. Does nothing if no grammar is set.
     ///
     /// Defaults to 0.
+    ///
+    /// # Panics
+    /// This method will panic if the grammar has no rule `start_rule`.
     pub fn set_start_rule(&mut self, start_rule: usize) {
-        if self.grammar.is_some() {
+        if let Some(grammar) = &self.grammar {
+            assert!(
+                start_rule < grammar.rules.len(),
+                "Start rule {start_rule} is not in the grammar"
+            );
             self.fp.i_start_rule = start_rule;
         }
     }
@@ -792,42 +820,34 @@ impl<'a, 'b> FullParams<'a, 'b> {
     /// // ... further usage of params ...
     /// ```
     pub fn set_initial_prompt(&mut self, initial_prompt: &str) {
-        self.fp.initial_prompt = CString::new(initial_prompt)
+        let initial_prompt: Arc<CStr> = CString::new(initial_prompt)
             .expect("Initial prompt contains null byte")
-            .into_raw() as *const c_char;
+            .into();
+        self.fp.initial_prompt = initial_prompt.as_ptr();
+        self.initial_prompt = Some(initial_prompt);
     }
+}
 
-    /// Enable or disable VAD.
-    ///
-    /// # Panics
-    /// This method will panic if `vad_model_path` is not set prior to enabling VAD.
-    pub fn enable_vad(&mut self, vad: bool) {
-        if vad && self.fp.vad_model_path.is_null() {
-            panic!("Set a VAD model path before calling enable_vad");
-        }
-
-        self.fp.vad = vad;
-    }
-
-    /// Set the path where a VAD model can be found. Passing `None` will clear it and disable VAD.
-    ///
-    /// # Panics
-    /// This method will panic if `vad_model_path` contains a null byte.
-    pub fn set_vad_model_path(&mut self, vad_model_path: Option<&str>) {
-        self.fp.vad_model_path = if let Some(vad_model_path) = vad_model_path {
-            CString::new(vad_model_path)
-                .expect("VAD model path contains null byte")
-                .into_raw() as *const c_char
-        } else {
-            self.fp.vad = false;
-
-            std::ptr::null()
+impl Grammar {
+    fn new(rules: &[Vec<WhisperGrammarElement>]) -> Self {
+        assert!(!rules.is_empty(), "Grammar has no rules");
+        let is_missing = |element: &WhisperGrammarElement| {
+            element.element_type == WhisperGrammarElementType::RuleReference
+                && element.value as usize >= rules.len()
         };
-    }
+        assert!(
+            !rules.iter().flatten().any(is_missing),
+            "Grammar references a rule that it does not contain"
+        );
 
-    /// Replace the VAD model parameters.
-    pub fn set_vad_params(&mut self, params: WhisperVadParams) {
-        self.fp.vad_params = params.into_inner();
+        // whisper.cpp reads a rule up to its first end element.
+        let end = WhisperGrammarElement::new(WhisperGrammarElementType::End, 0);
+        let rules: Vec<Vec<_>> = rules
+            .iter()
+            .map(|rule| rule.iter().chain([&end]).map(|e| e.to_c_type()).collect())
+            .collect();
+        let table = rules.iter().map(|rule| rule.as_ptr()).collect();
+        Self { rules, table }
     }
 }
 
@@ -878,7 +898,10 @@ impl Debug for FullParams<'_, '_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("FullParams")
             .field("fp", &self.fp)
-            .field("grammar", &self.grammar)
+            .field(
+                "grammar",
+                &self.grammar.as_ref().map(|grammar| &grammar.rules),
+            )
             .field(
                 "progress_callback_safe",
                 &self
@@ -981,6 +1004,52 @@ mod test_whisper_params_initial_prompt {
             long_prompt.as_str(),
             "The initial prompt should match the long string provided."
         );
+    }
+}
+
+#[cfg(test)]
+mod test_whisper_params_strings {
+    use super::*;
+
+    #[test]
+    fn test_strings_are_dropped_with_the_last_params() {
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_language(Some("de"));
+        params.set_initial_prompt("Hello, world!");
+        let language = Arc::downgrade(params.language.as_ref().unwrap());
+        let initial_prompt = Arc::downgrade(params.initial_prompt.as_ref().unwrap());
+        let clone = params.clone();
+
+        drop(params);
+        assert_eq!(unsafe { CStr::from_ptr(clone.fp.language) }, c"de");
+        assert_eq!(clone.get_initial_prompt(), "Hello, world!");
+        drop(clone);
+        assert!(language.upgrade().is_none(), "the language was freed");
+        assert!(initial_prompt.upgrade().is_none(), "the prompt was freed");
+    }
+}
+
+#[cfg(test)]
+mod test_whisper_params_grammar {
+    use super::*;
+
+    fn reference(rule: u32) -> WhisperGrammarElement {
+        WhisperGrammarElement::new(WhisperGrammarElementType::RuleReference, rule)
+    }
+
+    #[test]
+    #[should_panic(expected = "references a rule that it does not contain")]
+    fn test_grammar_with_a_missing_rule() {
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_grammar(Some(&[vec![reference(1)]]));
+    }
+
+    #[test]
+    #[should_panic(expected = "Start rule 1 is not in the grammar")]
+    fn test_start_rule_outside_the_grammar() {
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_grammar(Some(&[vec![reference(0)]]));
+        params.set_start_rule(1);
     }
 }
 
