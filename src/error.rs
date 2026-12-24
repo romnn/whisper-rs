@@ -38,8 +38,8 @@ pub enum WhisperError {
     NullPointer,
     /// Generic whisper error. Varies depending on the function.
     GenericError(c_int),
-    /// Whisper failed to convert the provided text into tokens.
-    InvalidText,
+    /// More tokens were needed than allowed.
+    TooManyTokens { needed: usize, max: usize },
     /// Creating a state pointer failed. Check stderr for more information.
     FailedToCreateState,
     /// No samples were provided.
@@ -112,10 +112,13 @@ impl std::fmt::Display for WhisperError {
                 idx
             ),
             NullPointer => write!(f, "Whisper returned a null pointer."),
-            InvalidText => write!(
-                f,
-                "Whisper failed to convert the provided text into tokens."
-            ),
+            TooManyTokens { needed, max } => {
+                write!(
+                    f,
+                    "Too many tokens: {} needed, at most {} allowed.",
+                    needed, max
+                )
+            }
             FailedToCreateState => write!(f, "Creating a state pointer failed."),
             GenericError(c_int) => write!(
                 f,
