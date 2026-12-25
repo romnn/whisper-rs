@@ -97,9 +97,11 @@ impl WhisperContext {
     ///
     /// # Arguments
     /// * text: The text to convert.
+    /// * max_tokens: The most tokens the text may need.
     ///
     /// # Returns
-    /// `Ok(Vec<WhisperTokenId>)` on success, `Err(WhisperError)` on failure.
+    /// `Ok(Vec<WhisperTokenId>)` on success, [`WhisperError::TooManyTokens`] when the text needs
+    /// more than `max_tokens`, another `Err(WhisperError)` on failure.
     ///
     /// # C++ equivalent
     /// `int whisper_tokenize(struct whisper_context * ctx, const char * text, whisper_token * tokens, int n_max_tokens);`

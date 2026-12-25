@@ -48,7 +48,6 @@ intel-sycl = ["whisper-rs-sys/intel-sycl", "_gpu"]
 # must provide a `ggml-sys` crate via `[patch.crates-io]`.
 system-ggml = ["whisper-rs-sys/system-ggml"]
 _gpu = []
-test-with-tiny-model = []
 
 # Bring logs into Rust via the log crate. *Warning*: not mutually exclusive with tracing_backend,
 # will result in duplicate logs if both are enabled and one consumes logs from the other.

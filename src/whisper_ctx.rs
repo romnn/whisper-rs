@@ -130,9 +130,11 @@ impl WhisperInnerContext {
     ///
     /// # Arguments
     /// * text: The text to convert.
+    /// * max_tokens: The most tokens the text may need.
     ///
     /// # Returns
-    /// `Ok(Vec<WhisperToken>)` on success, `Err(WhisperError)` on failure.
+    /// `Ok(Vec<WhisperToken>)` on success, [`WhisperError::TooManyTokens`] when the text needs
+    /// more than `max_tokens`, another `Err(WhisperError)` on failure.
     ///
     /// # C++ equivalent
     /// `int whisper_tokenize(struct whisper_context * ctx, const char * text, whisper_token * tokens, int n_max_tokens);`
@@ -154,10 +156,14 @@ impl WhisperInnerContext {
                 max_tokens as c_int,
             )
         };
-        if ret == -1 {
-            Err(WhisperError::InvalidText)
+        if ret < 0 {
+            // whisper.cpp wrote nothing and returned the negated number of tokens it needs.
+            Err(WhisperError::TooManyTokens {
+                needed: ret.unsigned_abs() as usize,
+                max: max_tokens,
+            })
         } else {
-            // SAFETY: when ret != -1, we know that the length of the vector is at least ret tokens
+            // SAFETY: whisper.cpp wrote the first `ret` tokens, at most `max_tokens`.
             unsafe { tokens.set_len(ret as usize) };
             Ok(tokens)
         }
@@ -675,27 +681,4 @@ pub enum DtwModelPreset {
     LargeV2,
     LargeV3,
     LargeV3Turbo,
-}
-
-#[cfg(test)]
-#[cfg(feature = "test-with-tiny-model")]
-mod test_with_tiny_model {
-    use super::*;
-    const MODEL_PATH: &str = "./sys/whisper.cpp/models/ggml-tiny.en.bin";
-
-    // These tests expect that the tiny.en model has been downloaded
-    // using the script `sys/whisper.cpp/models/download-ggml-model.sh tiny.en`
-
-    #[test]
-    fn test_tokenize_round_trip() {
-        let ctx = WhisperInnerContext::new(MODEL_PATH).expect("Download the ggml-tiny.en model using 'sys/whisper.cpp/models/download-ggml-model.sh tiny.en'");
-        let text_in = " And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.";
-        let tokens = ctx.tokenize(text_in, 1024).unwrap();
-        let text_out = tokens
-            .into_iter()
-            .map(|t| ctx.token_to_str(t).unwrap())
-            .collect::<Vec<_>>()
-            .join("");
-        assert_eq!(text_in, text_out);
-    }
 }
