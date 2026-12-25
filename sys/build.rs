@@ -4,10 +4,11 @@ extern crate bindgen;
 extern crate semver;
 
 use cmake::Config;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn main() {
     let target = env::var("TARGET").unwrap();
@@ -41,7 +42,7 @@ fn main() {
 
     #[cfg(feature = "openblas")]
     if link_ggml {
-        if let Ok(openblas_path) = env::var("OPENBLAS_PATH") {
+        if let Some(openblas_path) = tracked_env("OPENBLAS_PATH") {
             println!(
                 "cargo::rustc-link-search={}",
                 PathBuf::from(openblas_path).join("lib").display()
@@ -61,7 +62,7 @@ fn main() {
         println!("cargo:rustc-link-lib=cuda");
         cfg_if::cfg_if! {
             if #[cfg(target_os = "windows")] {
-                let cuda_path = PathBuf::from(env::var("CUDA_PATH").unwrap()).join("lib/x64");
+                let cuda_path = PathBuf::from(tracked_env("CUDA_PATH").unwrap()).join("lib/x64");
                 println!("cargo:rustc-link-search={}", cuda_path.display());
             } else {
                 println!("cargo:rustc-link-lib=culibos");
@@ -111,37 +112,26 @@ fn main() {
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let whisper_root = out.join("whisper.cpp");
+    let build_dir = out.join("build");
 
-    // The copy is reused across builds, so it is refreshed whenever the submodule moves;
-    // otherwise CMake would keep compiling the previous release while bindgen reads the new
-    // headers.
-    let source_stamp = whisper_source_stamp(Path::new("./whisper.cpp"));
-    let stamp_path = out.join("whisper.cpp.stamp");
-    let copy_is_current = whisper_root.exists()
-        && std::fs::read_to_string(&stamp_path).is_ok_and(|recorded| recorded == source_stamp);
-    if !copy_is_current {
-        if whisper_root.exists() {
-            std::fs::remove_dir_all(&whisper_root).unwrap_or_else(|e| {
-                panic!(
-                    "Failed to clear stale whisper sources in {}: {}",
-                    whisper_root.display(),
-                    e
-                )
-            });
+    // OUT_DIR still holds the previous run.
+    // Its CMake cache would keep every option and package path that has been unset since.
+    for stale in [&whisper_root, &build_dir] {
+        if stale.exists() {
+            std::fs::remove_dir_all(stale)
+                .unwrap_or_else(|e| panic!("Failed to clear {}: {}", stale.display(), e));
         }
-        std::fs::create_dir_all(&whisper_root).unwrap();
-        fs_extra::dir::copy("./whisper.cpp", &out, &Default::default()).unwrap_or_else(|e| {
-            panic!(
-                "Failed to copy whisper sources into {}: {}",
-                whisper_root.display(),
-                e
-            )
-        });
-        std::fs::write(&stamp_path, &source_stamp)
-            .unwrap_or_else(|e| panic!("Failed to write {}: {}", stamp_path.display(), e));
     }
+    std::fs::create_dir_all(&whisper_root).unwrap();
+    fs_extra::dir::copy("./whisper.cpp", &out, &Default::default()).unwrap_or_else(|e| {
+        panic!(
+            "Failed to copy whisper sources into {}: {}",
+            whisper_root.display(),
+            e
+        )
+    });
 
-    if env::var("WHISPER_DONT_GENERATE_BINDINGS").is_ok() {
+    if tracked_env("WHISPER_DONT_GENERATE_BINDINGS").is_some() {
         let _: u64 = std::fs::copy("src/bindings.rs", out.join("bindings.rs"))
             .expect("Failed to copy bindings.rs");
     } else {
@@ -159,40 +149,35 @@ fn main() {
         .map_err(|v| v.to_string())
         .unwrap();
 
+        // The ggml that whisper.cpp compiles against, so the bindings describe the linked library.
+        let ggml_include = if cfg!(feature = "system-ggml") {
+            PathBuf::from(system_ggml_prefix()).join("include")
+        } else {
+            PathBuf::from("whisper.cpp/ggml/include")
+        };
+
         let bindings = bindgen::Builder::default()
             .rust_edition(bindgen::RustEdition::Edition2021)
             .rust_target(package_msrv)
             .header("wrapper.h");
 
         #[cfg(feature = "metal")]
-        let bindings = bindings.header("whisper.cpp/ggml/include/ggml-metal.h");
+        let bindings = bindings.header(ggml_include.join("ggml-metal.h").display().to_string());
         #[cfg(feature = "vulkan")]
         let bindings = bindings
-            .header("whisper.cpp/ggml/include/ggml-vulkan.h")
+            .header(ggml_include.join("ggml-vulkan.h").display().to_string())
             .clang_arg("-DGGML_USE_VULKAN=1");
 
-        let bindings = bindings
+        bindings
             .clang_arg("-I./whisper.cpp/")
             .clang_arg("-I./whisper.cpp/include")
-            .clang_arg("-I./whisper.cpp/ggml/include")
+            .clang_arg(format!("-I{}", ggml_include.display()))
             .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
-            .generate();
-
-        match bindings {
-            Ok(b) => {
-                let out_path = PathBuf::from(env::var("OUT_DIR").unwrap());
-                b.write_to_file(out_path.join("bindings.rs"))
-                    .expect("Couldn't write bindings!");
-            }
-            Err(e) => {
-                println!("cargo:warning=Unable to generate bindings: {}", e);
-                println!("cargo:warning=Using bundled bindings.rs, which may be out of date");
-                // copy src/bindings.rs to OUT_DIR
-                std::fs::copy("src/bindings.rs", out.join("bindings.rs"))
-                    .expect("Unable to copy bindings.rs");
-            }
-        }
-    };
+            .generate()
+            .expect("Unable to generate bindings")
+            .write_to_file(out.join("bindings.rs"))
+            .expect("Couldn't write bindings!");
+    }
 
     // stop if we're on docs.rs
     if env::var("DOCS_RS").is_ok() {
@@ -213,51 +198,6 @@ fn main() {
         .define("WHISPER_BUILD_EXAMPLES", "OFF")
         .very_verbose(true)
         .pic(true);
-
-    if cfg!(feature = "system-ggml") {
-        // Share a single externally-built ggml with llama-cpp-sys-2 instead of
-        // building this crate's own bundled copy. `ggml-sys` (declared as an
-        // optional `[dependencies]` entry, activated by this feature) installs
-        // ggml under its own OUT_DIR and exports the path via
-        // `cargo:cmake_prefix_path=…`. Cargo surfaces that to this build script
-        // as `DEP_GGML_CMAKE_PREFIX_PATH`. Pointing CMAKE_PREFIX_PATH at it lets
-        // whisper.cpp's `find_package(ggml REQUIRED)` (triggered by
-        // WHISPER_USE_SYSTEM_GGML=ON) resolve against the shared build.
-        config.define("WHISPER_USE_SYSTEM_GGML", "ON");
-        let ggml_prefix = std::env::var("DEP_GGML_CMAKE_PREFIX_PATH").unwrap_or_else(|_| {
-            panic!(
-                "system-ggml feature is enabled but DEP_GGML_CMAKE_PREFIX_PATH is not set.\n\
-                 This means ggml-sys is not in the dependency graph. Did you forget to\n\
-                 enable the feature in the consuming workspace (e.g. via [patch.crates-io]\n\
-                 redirecting ggml-sys to a workspace-local crate)?"
-            )
-        });
-        config.define("CMAKE_PREFIX_PATH", &ggml_prefix);
-        println!("cargo:rerun-if-env-changed=DEP_GGML_INCLUDE");
-        println!("cargo:rerun-if-env-changed=DEP_GGML_CMAKE_PREFIX_PATH");
-        println!("cargo:rerun-if-env-changed=DEP_GGML_GGML_REV");
-
-        // Soft check for ggml SHA drift between the linked libggml and the headers
-        // bindgen reads from. Emits a `cargo:warning=` (not a panic) because
-        // ggml's exposed C API is API/ABI-stable across small drift windows —
-        // we still want to know if the gap grows.
-        let bundled_sync = std::path::Path::new("whisper.cpp/scripts/sync-ggml.last");
-        if let Ok(bundled_sha) = std::fs::read_to_string(bundled_sync) {
-            let bundled_sha = bundled_sha.trim();
-            if let Ok(expected_sha) = std::env::var("DEP_GGML_GGML_REV") {
-                if bundled_sha != expected_sha {
-                    println!(
-                        "cargo:warning=ggml SHA drift: ggml-sys is pinned at {expected_sha} but \
-                         this fork's bundled whisper.cpp/ggml synced from {bundled_sha}. The \
-                         linked libggml comes from ggml-sys's SHA, while bindgen reads bundled \
-                         headers. Safe only if ggml's C API is binary-compatible across this \
-                         range. Bump the whisper.cpp submodule to a commit whose \
-                         scripts/sync-ggml.last matches ggml-sys's pin to make this exact."
-                    );
-                }
-            }
-        }
-    }
 
     if cfg!(target_os = "windows") {
         config.cxxflag("/utf-8");
@@ -345,14 +285,24 @@ fn main() {
     }
 
     // Allow passing any WHISPER or CMAKE compile flags
-    for (key, value) in env::vars() {
-        let is_whisper_flag =
-            key.starts_with("WHISPER_") && key != "WHISPER_DONT_GENERATE_BINDINGS";
-        let is_ggml_flag = key.starts_with("GGML_");
-        let is_cmake_flag = key.starts_with("CMAKE_");
-        if is_whisper_flag || is_ggml_flag || is_cmake_flag {
-            config.define(&key, &value);
+    for name in cmake_options() {
+        if let Some(value) = tracked_env(&name) {
+            config.define(&name, &value);
         }
+    }
+
+    // After the loop, so the environment cannot replace the ggml that ggml-sys links.
+    if cfg!(feature = "system-ggml") {
+        // Share a single externally-built ggml with llama-cpp-sys-2 instead of
+        // building this crate's own bundled copy. `ggml-sys` (declared as an
+        // optional `[dependencies]` entry, activated by this feature) installs
+        // ggml under its own OUT_DIR and exports the path via
+        // `cargo:cmake_prefix_path=…`. Cargo surfaces that to this build script
+        // as `DEP_GGML_CMAKE_PREFIX_PATH`. Pointing CMAKE_PREFIX_PATH at it lets
+        // whisper.cpp's `find_package(ggml REQUIRED)` (triggered by
+        // WHISPER_USE_SYSTEM_GGML=ON) resolve against the shared build.
+        config.define("WHISPER_USE_SYSTEM_GGML", "ON");
+        config.define("CMAKE_PREFIX_PATH", system_ggml_prefix());
     }
 
     if cfg!(not(feature = "openmp")) {
@@ -369,7 +319,7 @@ fn main() {
 
     let destination = config.build();
 
-    add_link_search_path(&out.join("build")).unwrap();
+    add_link_search_path(&build_dir).unwrap();
 
     println!("cargo:rustc-link-search=native={}", destination.display());
 
@@ -486,23 +436,73 @@ fn get_whisper_cpp_version(whisper_root: &std::path::Path) -> std::io::Result<Op
     })
 }
 
-/// Identifies the whisper.cpp sources: the submodule commit in a git checkout, otherwise the
-/// contents of its `CMakeLists.txt`, which carries the release version.
-fn whisper_source_stamp(whisper_src: &Path) -> String {
-    // Without its own `.git`, `git rev-parse` would report an enclosing repository's commit.
-    if whisper_src.join(".git").exists() {
-        let head = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(whisper_src)
-            .output()
-            .ok()
-            .filter(|output| output.status.success());
-        if let Some(output) = head {
-            return format!("commit {}", String::from_utf8_lossy(&output.stdout).trim());
-        }
+/// Reads a variable and reruns this script when it changes.
+fn tracked_env(name: &str) -> Option<String> {
+    println!("cargo:rerun-if-env-changed={name}");
+    env::var(name).ok()
+}
+
+/// Where ggml-sys installed the ggml that it links.
+fn system_ggml_prefix() -> String {
+    tracked_env("DEP_GGML_CMAKE_PREFIX_PATH").unwrap_or_else(|| {
+        panic!(
+            "system-ggml feature is enabled but DEP_GGML_CMAKE_PREFIX_PATH is not set.\n\
+             This means ggml-sys is not in the dependency graph. Did you forget to\n\
+             enable the feature in the consuming workspace (e.g. via [patch.crates-io]\n\
+             redirecting ggml-sys to a workspace-local crate)?"
+        )
+    })
+}
+
+/// The variables of CMake itself that can be set through the environment.
+/// CMake reads the compiler launchers from there on its own.
+const CMAKE_VARIABLES: [&str; 28] = [
+    "CMAKE_ANDROID_ARCH_ABI",
+    "CMAKE_ANDROID_NDK",
+    "CMAKE_BUILD_TYPE",
+    "CMAKE_C_COMPILER",
+    "CMAKE_C_FLAGS",
+    "CMAKE_CUDA_ARCHITECTURES",
+    "CMAKE_CUDA_COMPILER",
+    "CMAKE_CUDA_FLAGS",
+    "CMAKE_CUDA_HOST_COMPILER",
+    "CMAKE_CXX_COMPILER",
+    "CMAKE_CXX_FLAGS",
+    "CMAKE_FIND_ROOT_PATH",
+    "CMAKE_GENERATOR",
+    "CMAKE_HIP_ARCHITECTURES",
+    "CMAKE_HIP_COMPILER",
+    "CMAKE_HIP_FLAGS",
+    "CMAKE_INTERPROCEDURAL_OPTIMIZATION",
+    "CMAKE_MAKE_PROGRAM",
+    "CMAKE_MSVC_RUNTIME_LIBRARY",
+    "CMAKE_OSX_ARCHITECTURES",
+    "CMAKE_OSX_DEPLOYMENT_TARGET",
+    "CMAKE_OSX_SYSROOT",
+    "CMAKE_PREFIX_PATH",
+    "CMAKE_SYSROOT",
+    "CMAKE_SYSTEM_NAME",
+    "CMAKE_SYSTEM_PROCESSOR",
+    "CMAKE_SYSTEM_VERSION",
+    "CMAKE_TOOLCHAIN_FILE",
+];
+
+/// The options that can be set through the environment: [`CMAKE_VARIABLES`] and everything that the
+/// top-level CMake files of whisper.cpp and ggml name.
+fn cmake_options() -> BTreeSet<String> {
+    let mut names = BTreeSet::from(CMAKE_VARIABLES.map(String::from));
+    for path in [
+        "whisper.cpp/CMakeLists.txt",
+        "whisper.cpp/ggml/CMakeLists.txt",
+    ] {
+        let cmake_lists = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {}", path, e));
+        names.extend(
+            cmake_lists
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| word.starts_with("WHISPER_") || word.starts_with("GGML_"))
+                .map(String::from),
+        );
     }
-    let cmake_lists = whisper_src.join("CMakeLists.txt");
-    let contents = std::fs::read_to_string(&cmake_lists)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {}", cmake_lists.display(), e));
-    format!("cmake {contents}")
+    names
 }
