@@ -4,10 +4,11 @@ extern crate bindgen;
 extern crate semver;
 
 use cmake::Config;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn main() {
     let target = env::var("TARGET").unwrap();
@@ -82,9 +83,11 @@ fn main() {
             if #[cfg(target_os = "windows")] {
                 panic!("Due to a problem with the last revision of the ROCm 5.7 library, it is not possible to compile the library for the windows environment.\nSee https://github.com/ggerganov/whisper.cpp/issues/2202 for more details.")
             } else {
-                let hip_path = match tracked_env("HIP_PATH") {
-                    Some(path) => PathBuf::from(path),
-                    None => PathBuf::from("/opt/rocm"),
+                println!("cargo:rerun-if-env-changed=HIP_PATH");
+
+                let hip_path = match env::var("HIP_PATH") {
+                    Ok(path) =>PathBuf::from(path),
+                    Err(_) => PathBuf::from("/opt/rocm"),
                 };
                 let hip_lib_path = hip_path.join("lib");
 
@@ -216,7 +219,8 @@ fn main() {
         config.define("GGML_HIP", "ON");
         config.define("CMAKE_C_COMPILER", "hipcc");
         config.define("CMAKE_CXX_COMPILER", "hipcc");
-        if let Some(gpu_targets) = tracked_env("AMDGPU_TARGETS") {
+        println!("cargo:rerun-if-env-changed=AMDGPU_TARGETS");
+        if let Ok(gpu_targets) = env::var("AMDGPU_TARGETS") {
             config.define("AMDGPU_TARGETS", gpu_targets);
         }
     }
@@ -224,20 +228,22 @@ fn main() {
     if cfg!(feature = "vulkan") {
         config.define("GGML_VULKAN", "ON");
         if cfg!(windows) {
+            println!("cargo:rerun-if-env-changed=VULKAN_SDK");
             println!("cargo:rustc-link-lib=vulkan-1");
-            let vulkan_path = match tracked_env("VULKAN_SDK") {
-                Some(path) => PathBuf::from(path),
-                None => panic!(
+            let vulkan_path = match env::var("VULKAN_SDK") {
+                Ok(path) => PathBuf::from(path),
+                Err(_) => panic!(
                     "Please install Vulkan SDK and ensure that VULKAN_SDK env variable is set"
                 ),
             };
             let vulkan_lib_path = vulkan_path.join("Lib");
             println!("cargo:rustc-link-search={}", vulkan_lib_path.display());
         } else if cfg!(target_os = "macos") {
+            println!("cargo:rerun-if-env-changed=VULKAN_SDK");
             println!("cargo:rustc-link-lib=vulkan");
-            let vulkan_path = match tracked_env("VULKAN_SDK") {
-                Some(path) => PathBuf::from(path),
-                None => panic!(
+            let vulkan_path = match env::var("VULKAN_SDK") {
+                Ok(path) => PathBuf::from(path),
+                Err(_) => panic!(
                     "Please install Vulkan SDK and ensure that VULKAN_SDK env variable is set"
                 ),
             };
@@ -251,9 +257,11 @@ fn main() {
     if cfg!(feature = "openblas") {
         config.define("GGML_BLAS", "ON");
         config.define("GGML_BLAS_VENDOR", "OpenBLAS");
-        let blas_include_dirs = tracked_env("BLAS_INCLUDE_DIRS")
-            .expect("BLAS_INCLUDE_DIRS environment variable must be set when using OpenBLAS");
-        config.define("BLAS_INCLUDE_DIRS", blas_include_dirs);
+        if env::var("BLAS_INCLUDE_DIRS").is_err() {
+            panic!("BLAS_INCLUDE_DIRS environment variable must be set when using OpenBLAS");
+        }
+        config.define("BLAS_INCLUDE_DIRS", env::var("BLAS_INCLUDE_DIRS").unwrap());
+        println!("cargo:rerun-if-env-changed=BLAS_INCLUDE_DIRS");
     }
 
     if cfg!(feature = "metal") {
@@ -277,9 +285,9 @@ fn main() {
     }
 
     // Allow passing any WHISPER or CMAKE compile flags
-    for (key, value) in env::vars() {
-        if is_cmake_option(&key) {
-            config.define(&key, &value);
+    for name in cmake_options() {
+        if let Some(value) = tracked_env(&name) {
+            config.define(&name, &value);
         }
     }
 
@@ -310,7 +318,6 @@ fn main() {
     }
 
     let destination = config.build();
-    track_cmake_options(&build_dir);
 
     add_link_search_path(&build_dir).unwrap();
 
@@ -447,30 +454,55 @@ fn system_ggml_prefix() -> String {
     })
 }
 
-/// Whether the environment variable `name` is passed on to CMake.
-fn is_cmake_option(name: &str) -> bool {
-    name != "WHISPER_DONT_GENERATE_BINDINGS"
-        && ["WHISPER_", "GGML_", "CMAKE_"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-}
+/// The variables of CMake itself that can be set through the environment.
+/// CMake reads the compiler launchers from there on its own.
+const CMAKE_VARIABLES: [&str; 28] = [
+    "CMAKE_ANDROID_ARCH_ABI",
+    "CMAKE_ANDROID_NDK",
+    "CMAKE_BUILD_TYPE",
+    "CMAKE_C_COMPILER",
+    "CMAKE_C_FLAGS",
+    "CMAKE_CUDA_ARCHITECTURES",
+    "CMAKE_CUDA_COMPILER",
+    "CMAKE_CUDA_FLAGS",
+    "CMAKE_CUDA_HOST_COMPILER",
+    "CMAKE_CXX_COMPILER",
+    "CMAKE_CXX_FLAGS",
+    "CMAKE_FIND_ROOT_PATH",
+    "CMAKE_GENERATOR",
+    "CMAKE_HIP_ARCHITECTURES",
+    "CMAKE_HIP_COMPILER",
+    "CMAKE_HIP_FLAGS",
+    "CMAKE_INTERPROCEDURAL_OPTIMIZATION",
+    "CMAKE_MAKE_PROGRAM",
+    "CMAKE_MSVC_RUNTIME_LIBRARY",
+    "CMAKE_OSX_ARCHITECTURES",
+    "CMAKE_OSX_DEPLOYMENT_TARGET",
+    "CMAKE_OSX_SYSROOT",
+    "CMAKE_PREFIX_PATH",
+    "CMAKE_SYSROOT",
+    "CMAKE_SYSTEM_NAME",
+    "CMAKE_SYSTEM_PROCESSOR",
+    "CMAKE_SYSTEM_VERSION",
+    "CMAKE_TOOLCHAIN_FILE",
+];
 
-/// Reruns this script when a variable that is passed on to CMake changes.
-fn track_cmake_options(build_dir: &Path) {
-    let cache = std::fs::read_to_string(build_dir.join("CMakeCache.txt"))
-        .expect("Failed to read the CMake cache");
-    // The cache names every option of whisper.cpp and ggml, set or not.
-    let cached = cache
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, _)| name);
-    // CMake caches these only once they are set.
-    let uncached = [
-        "CMAKE_CUDA_ARCHITECTURES",
-        "CMAKE_PREFIX_PATH",
-        "CMAKE_TOOLCHAIN_FILE",
-    ];
-    for name in cached.chain(uncached).filter(|name| is_cmake_option(name)) {
-        println!("cargo:rerun-if-env-changed={name}");
+/// The options that can be set through the environment: [`CMAKE_VARIABLES`] and everything that the
+/// top-level CMake files of whisper.cpp and ggml name.
+fn cmake_options() -> BTreeSet<String> {
+    let mut names = BTreeSet::from(CMAKE_VARIABLES.map(String::from));
+    for path in [
+        "whisper.cpp/CMakeLists.txt",
+        "whisper.cpp/ggml/CMakeLists.txt",
+    ] {
+        let cmake_lists = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {}", path, e));
+        names.extend(
+            cmake_lists
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| word.starts_with("WHISPER_") || word.starts_with("GGML_"))
+                .map(String::from),
+        );
     }
+    names
 }
