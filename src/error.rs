@@ -38,6 +38,8 @@ pub enum WhisperError {
     NullPointer,
     /// Generic whisper error. Varies depending on the function.
     GenericError(c_int),
+    /// No tokens were provided.
+    NoTokens,
     /// More tokens were needed than allowed.
     TooManyTokens { needed: usize, max: usize },
     /// Creating a state pointer failed. Check stderr for more information.
@@ -112,6 +114,7 @@ impl std::fmt::Display for WhisperError {
                 idx
             ),
             NullPointer => write!(f, "Whisper returned a null pointer."),
+            NoTokens => write!(f, "Input token list was empty."),
             TooManyTokens { needed, max } => {
                 write!(
                     f,
