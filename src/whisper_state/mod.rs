@@ -298,6 +298,9 @@ impl WhisperState {
     ///
     /// This is usually the only function you need to call as an end user.
     ///
+    /// It transcribes silence too.
+    /// To leave silence out, find the speech with [`crate::WhisperVadContext`] first.
+    ///
     /// # Arguments
     /// * params: [crate::FullParams] struct.
     /// * pcm: raw PCM audio data, 32 bit floating point at a sample rate of 16 kHz, 1 channel.

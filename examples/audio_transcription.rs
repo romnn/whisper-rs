@@ -39,7 +39,7 @@ fn main() -> Result<(), &'static str> {
         n_head,
     });
     context_param.dtw_parameters.mode = whisper_rs::DtwMode::Custom {
-        aheads: &custom_aheads,
+        aheads: custom_aheads.to_vec(),
     };
 
     // Load a context and model

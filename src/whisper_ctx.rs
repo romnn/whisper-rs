@@ -32,6 +32,11 @@ fn path_to_bytes(path: &Path) -> Result<Cow<'_, [u8]>, WhisperError> {
 #[derive(Debug)]
 pub struct WhisperInnerContext {
     pub(crate) ctx: *mut whisper_rs_sys::whisper_context,
+    #[expect(
+        dead_code,
+        reason = "keeps the custom DTW heads alive, which whisper.cpp reads for as long as the context lives"
+    )]
+    parameters: WhisperContextParameters,
 }
 
 impl WhisperInnerContext {
@@ -60,7 +65,7 @@ impl WhisperInnerContext {
         if ctx.is_null() {
             Err(WhisperError::InitError)
         } else {
-            Ok(Self { ctx })
+            Ok(Self { ctx, parameters })
         }
     }
 
@@ -92,10 +97,12 @@ impl WhisperInnerContext {
         parameters: WhisperContextParameters,
         on_progress: impl FnMut(f32) + Send,
     ) -> Result<Self, WhisperError> {
-        // `parameters` stays alive for the call because the C struct borrows its DTW heads.
         let ctx =
             crate::file_loader::init_with_progress(path, parameters.to_c_struct(), on_progress)?;
-        Ok(Self { ctx: ctx.as_ptr() })
+        Ok(Self {
+            ctx: ctx.as_ptr(),
+            parameters,
+        })
     }
 
     /// Create a new WhisperContext from a buffer.
@@ -122,7 +129,7 @@ impl WhisperInnerContext {
         if ctx.is_null() {
             Err(WhisperError::InitError)
         } else {
-            Ok(Self { ctx })
+            Ok(Self { ctx, parameters })
         }
     }
 
@@ -496,7 +503,7 @@ unsafe impl Send for WhisperInnerContext {}
 unsafe impl Sync for WhisperInnerContext {}
 
 #[derive(Debug)]
-pub struct WhisperContextParameters<'a> {
+pub struct WhisperContextParameters {
     /// Use GPU if available.
     pub use_gpu: bool,
     /// Enable flash attention, default false
@@ -506,11 +513,11 @@ pub struct WhisperContextParameters<'a> {
     /// GPU device id, default 0
     pub gpu_device: c_int,
     /// DTW token level timestamp parameters
-    pub dtw_parameters: DtwParameters<'a>,
+    pub dtw_parameters: DtwParameters,
 }
 
 #[allow(clippy::derivable_impls)] // this impl cannot be derived
-impl<'a> Default for WhisperContextParameters<'a> {
+impl Default for WhisperContextParameters {
     fn default() -> Self {
         Self {
             use_gpu: cfg!(feature = "_gpu"),
@@ -520,7 +527,7 @@ impl<'a> Default for WhisperContextParameters<'a> {
         }
     }
 }
-impl<'a> WhisperContextParameters<'a> {
+impl WhisperContextParameters {
     pub fn new() -> Self {
         Self::default()
     }
@@ -536,7 +543,7 @@ impl<'a> WhisperContextParameters<'a> {
         self.gpu_device = gpu_device;
         self
     }
-    pub fn dtw_parameters(&mut self, dtw_parameters: DtwParameters<'a>) -> &mut Self {
+    pub fn dtw_parameters(&mut self, dtw_parameters: DtwParameters) -> &mut Self {
         self.dtw_parameters = dtw_parameters;
         self
     }
@@ -634,12 +641,12 @@ impl<'a> WhisperContextParameters<'a> {
 
 /// [EXPERIMENTAL] Enable Token-level timestamps with DTW, default Disabled
 #[derive(Debug, Clone)]
-pub struct DtwParameters<'a> {
-    pub mode: DtwMode<'a>,
+pub struct DtwParameters {
+    pub mode: DtwMode,
     pub dtw_mem_size: usize,
 }
 
-impl Default for DtwParameters<'_> {
+impl Default for DtwParameters {
     fn default() -> Self {
         Self {
             mode: DtwMode::None,
@@ -649,7 +656,7 @@ impl Default for DtwParameters<'_> {
 }
 
 #[derive(Debug, Clone)]
-pub enum DtwMode<'a> {
+pub enum DtwMode {
     /// DTW token level timestamps disabled
     None,
     /// Use N Top Most layers from loaded model
@@ -661,7 +668,7 @@ pub enum DtwMode<'a> {
     /// 0 < n_text_layer < model n_text_layer, 0 < n_head < model n_text_head for each element
     /// See details https://github.com/ggerganov/whisper.cpp/pull/1485#discussion_r1519681143
     Custom {
-        aheads: &'a [whisper_rs_sys::whisper_ahead],
+        aheads: Vec<whisper_rs_sys::whisper_ahead>,
     },
     /// Use predefined preset for standard models
     ModelPreset { model_preset: DtwModelPreset },

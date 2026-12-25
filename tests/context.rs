@@ -1,7 +1,8 @@
 //! Tests against the models without weights that whisper.cpp ships for its own tests.
 
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperError,
+    DtwAhead, DtwMode, FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters,
+    WhisperError, WhisperGrammarElement, WhisperGrammarElementType,
 };
 
 const MODEL_PATH: &str = concat!(
@@ -96,4 +97,42 @@ fn full_names_the_stage_that_failed() {
         abort_at_call(3),
         Err(WhisperError::FailedToDecode)
     ));
+}
+
+/// whisper.cpp reads the heads again for every state, long after the parameters were built.
+#[test]
+fn custom_dtw_heads_live_as_long_as_the_context() {
+    let head = |n_text_layer| DtwAhead {
+        n_text_layer,
+        n_head: 0,
+    };
+    let mut parameters = WhisperContextParameters::default();
+    parameters.dtw_parameters.mode = DtwMode::Custom {
+        aheads: vec![head(1); 8],
+    };
+    let ctx = WhisperContext::new_with_params(MODEL_PATH, parameters).expect("load the test model");
+
+    // Anything that was freed by now is overwritten with a layer no model has.
+    let _reused: Vec<_> = (0..1000).map(|_| vec![head(1_000_000); 8]).collect();
+    ctx.create_state().expect("create a state");
+}
+
+#[test]
+fn full_accepts_a_grammar_from_a_clone_of_the_params() {
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_grammar(Some(&[
+        vec![WhisperGrammarElement::new(
+            WhisperGrammarElementType::RuleReference,
+            1,
+        )],
+        vec![WhisperGrammarElement::new(
+            WhisperGrammarElementType::Character,
+            u32::from('a'),
+        )],
+    ]));
+    let clone = params.clone();
+    drop(params);
+
+    let mut state = context().create_state().expect("create a state");
+    state.full(clone, &[0.0; 16_000]).expect("transcribe");
 }
