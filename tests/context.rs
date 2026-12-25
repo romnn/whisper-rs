@@ -1,6 +1,8 @@
 //! Tests against the models without weights that whisper.cpp ships for its own tests.
 
-use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperError};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperError,
+};
 
 const MODEL_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -65,4 +67,33 @@ fn decode_checks_the_number_of_tokens() {
             other => panic!("expected too many tokens, got {other:?}"),
         }
     }
+}
+
+/// An abort surfaces as the error of the stage it stops.
+#[test]
+fn full_names_the_stage_that_failed() {
+    let mut state = context().create_state().expect("create a state");
+    // whisper.cpp asks once after the encoder and once after each run of the decoder.
+    let mut abort_at_call = |abort_at: usize| {
+        let mut calls = 0;
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_abort_callback_safe(move || {
+            calls += 1;
+            calls == abort_at
+        });
+        state.full(params, &[0.0; 16_000])
+    };
+
+    assert!(matches!(
+        abort_at_call(1),
+        Err(WhisperError::FailedToEncode)
+    ));
+    assert!(matches!(
+        abort_at_call(2),
+        Err(WhisperError::FailedToDecode)
+    ));
+    assert!(matches!(
+        abort_at_call(3),
+        Err(WhisperError::FailedToDecode)
+    ));
 }
